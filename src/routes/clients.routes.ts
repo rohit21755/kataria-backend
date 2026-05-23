@@ -162,8 +162,8 @@ router.post('/', async (req, res) => {
         await tx.ledgerEntry.create({
           data: {
             userId: user.id,
-            credit: (isCashCredit ? cashVal : 0) + (isBankCredit ? bankVal : 0),
-            debit: (isCashCredit ? 0 : cashVal) + (isBankCredit ? 0 : bankVal),
+            credit: 0,
+            debit: 0,
             balanceAfter: totalBalance,
             cashBalanceAfter: cashBalance,
             bankBalanceAfter: bankBalance,
@@ -319,23 +319,52 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
         netBankTxAmount += isCredit ? bankPart : -bankPart;
       }
 
-      let cashVal = openingCashBalance !== undefined ? Number(openingCashBalance) : existingClient.openingCashBalance;
-      let cashType = openingCashBalanceType !== undefined ? openingCashBalanceType : existingClient.openingCashBalanceType;
-      let bankVal = openingBankBalance !== undefined ? Number(openingBankBalance) : existingClient.openingBankBalance;
-      let bankType = openingBankBalanceType !== undefined ? openingBankBalanceType : existingClient.openingBankBalanceType;
+      const existingCashOpening = existingClient.openingCashBalanceType === 'CREDIT' 
+        ? existingClient.openingCashBalance 
+        : -existingClient.openingCashBalance;
+      const existingClosingCash = existingCashOpening + netCashTxAmount;
 
-      if (closingCashBalance !== undefined) {
+      const existingBankOpening = existingClient.openingBankBalanceType === 'CREDIT' 
+        ? existingClient.openingBankBalance 
+        : -existingClient.openingBankBalance;
+      const existingClosingBank = existingBankOpening + netBankTxAmount;
+
+      const hasCashOpeningChanged = 
+        (openingCashBalance !== undefined && Number(openingCashBalance) !== existingClient.openingCashBalance) ||
+        (openingCashBalanceType !== undefined && openingCashBalanceType !== existingClient.openingCashBalanceType);
+
+      let cashVal = existingClient.openingCashBalance;
+      let cashType = existingClient.openingCashBalanceType;
+
+      if (hasCashOpeningChanged) {
+        cashVal = openingCashBalance !== undefined ? Number(openingCashBalance) : existingClient.openingCashBalance;
+        cashType = openingCashBalanceType !== undefined ? openingCashBalanceType : existingClient.openingCashBalanceType;
+      } else if (closingCashBalance !== undefined) {
         const desiredClosingCash = Number(closingCashBalance);
-        const requiredOpeningCash = desiredClosingCash - netCashTxAmount;
-        cashVal = Math.abs(requiredOpeningCash);
-        cashType = requiredOpeningCash >= 0 ? 'CREDIT' : 'DEBIT';
+        if (Math.abs(desiredClosingCash - existingClosingCash) > 0.01) {
+          const requiredOpeningCash = desiredClosingCash - netCashTxAmount;
+          cashVal = Math.abs(requiredOpeningCash);
+          cashType = requiredOpeningCash >= 0 ? 'CREDIT' : 'DEBIT';
+        }
       }
 
-      if (closingBankBalance !== undefined) {
+      const hasBankOpeningChanged = 
+        (openingBankBalance !== undefined && Number(openingBankBalance) !== existingClient.openingBankBalance) ||
+        (openingBankBalanceType !== undefined && openingBankBalanceType !== existingClient.openingBankBalanceType);
+
+      let bankVal = existingClient.openingBankBalance;
+      let bankType = existingClient.openingBankBalanceType;
+
+      if (hasBankOpeningChanged) {
+        bankVal = openingBankBalance !== undefined ? Number(openingBankBalance) : existingClient.openingBankBalance;
+        bankType = openingBankBalanceType !== undefined ? openingBankBalanceType : existingClient.openingBankBalanceType;
+      } else if (closingBankBalance !== undefined) {
         const desiredClosingBank = Number(closingBankBalance);
-        const requiredOpeningBank = desiredClosingBank - netBankTxAmount;
-        bankVal = Math.abs(requiredOpeningBank);
-        bankType = requiredOpeningBank >= 0 ? 'CREDIT' : 'DEBIT';
+        if (Math.abs(desiredClosingBank - existingClosingBank) > 0.01) {
+          const requiredOpeningBank = desiredClosingBank - netBankTxAmount;
+          bankVal = Math.abs(requiredOpeningBank);
+          bankType = requiredOpeningBank >= 0 ? 'CREDIT' : 'DEBIT';
+        }
       }
 
       const client = await tx.clientProfile.update({
@@ -380,8 +409,8 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
         openingLedger = await tx.ledgerEntry.update({
           where: { id: openingLedger.id },
           data: {
-            credit: creditVal,
-            debit: debitVal,
+            credit: 0,
+            debit: 0,
             balanceAfter: totalBalance,
             cashBalanceAfter: cashBalance,
             bankBalanceAfter: bankBalance,
@@ -391,8 +420,8 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
         openingLedger = await tx.ledgerEntry.create({
           data: {
             userId: clientUserId,
-            credit: creditVal,
-            debit: debitVal,
+            credit: 0,
+            debit: 0,
             balanceAfter: totalBalance,
             cashBalanceAfter: cashBalance,
             bankBalanceAfter: bankBalance,
