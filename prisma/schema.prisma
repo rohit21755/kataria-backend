@@ -82,6 +82,11 @@ model ClientProfile {
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
+  openingCashBalance     Float    @default(0)
+  openingCashBalanceType String   @default("CREDIT") // "CREDIT" | "DEBIT"
+  openingBankBalance     Float    @default(0)
+  openingBankBalanceType String   @default("CREDIT") // "CREDIT" | "DEBIT"
+
   transactions        Transaction[] @relation("ClientTransactions")
 }
 
@@ -135,6 +140,8 @@ model LedgerEntry {
   debit         Float       @default(0)
   credit        Float       @default(0)
   balanceAfter  Float
+  cashBalanceAfter Float    @default(0)
+  bankBalanceAfter Float    @default(0)
   createdAt     DateTime    @default(now())
 }
 

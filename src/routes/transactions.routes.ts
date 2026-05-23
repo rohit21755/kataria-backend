@@ -175,9 +175,50 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
         where: { userId: clientProfile.userId },
         orderBy: { createdAt: 'desc' },
       });
-      const prevBalance = lastEntry?.balanceAfter ?? 0;
-      const isCredit = direction === 'IN'; // money coming IN = credit for the office/system
-      const newBalance = isCredit ? prevBalance + amount : prevBalance - amount;
+
+      let prevCashBalance = 0;
+      let prevBankBalance = 0;
+      let prevBalance = 0;
+
+      if (lastEntry) {
+        prevCashBalance = lastEntry.cashBalanceAfter ?? 0;
+        prevBankBalance = lastEntry.bankBalanceAfter ?? 0;
+        prevBalance = lastEntry.balanceAfter;
+      } else {
+        const client = await tx.clientProfile.findUnique({
+          where: { id: clientId },
+          select: {
+            openingCashBalance: true,
+            openingCashBalanceType: true,
+            openingBankBalance: true,
+            openingBankBalanceType: true,
+          },
+        });
+        if (client) {
+          const cashVal = client.openingCashBalance ?? 0;
+          const bankVal = client.openingBankBalance ?? 0;
+          prevCashBalance = client.openingCashBalanceType === 'CREDIT' ? cashVal : -cashVal;
+          prevBankBalance = client.openingBankBalanceType === 'CREDIT' ? bankVal : -bankVal;
+          prevBalance = prevCashBalance + prevBankBalance;
+        }
+      }
+
+      let transactionCashAmount = 0;
+      let transactionBankAmount = 0;
+
+      if (method === 'CASH') {
+        transactionCashAmount = Number(amount);
+      } else if (method === 'BANK') {
+        transactionBankAmount = Number(amount);
+      } else if (method === 'CASH_BANK') {
+        transactionCashAmount = Number(cashAmount || 0);
+        transactionBankAmount = Number(bankAmount || 0);
+      }
+
+      const isCredit = direction === 'IN';
+      const newCashBalance = isCredit ? prevCashBalance + transactionCashAmount : prevCashBalance - transactionCashAmount;
+      const newBankBalance = isCredit ? prevBankBalance + transactionBankAmount : prevBankBalance - transactionBankAmount;
+      const newBalance = newCashBalance + newBankBalance;
 
       await tx.ledgerEntry.create({
         data: {
@@ -186,6 +227,8 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
           credit: isCredit ? Number(amount) : 0,
           debit: isCredit ? 0 : Number(amount),
           balanceAfter: newBalance,
+          cashBalanceAfter: newCashBalance,
+          bankBalanceAfter: newBankBalance,
           createdAt: customDate || undefined,
         },
       });

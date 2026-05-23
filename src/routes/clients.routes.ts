@@ -17,12 +17,46 @@ router.get('/', async (req, res) => {
     const clients = await prisma.clientProfile.findMany({
       where: whereClause,
       include: {
-        user: { select: { id: true, firstName: true, lastName: true, phone: true } },
+        user: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            phone: true,
+            ledgerEntries: {
+              orderBy: { createdAt: 'desc' },
+              take: 1
+            }
+          }
+        },
         createdByUser: { select: { firstName: true, lastName: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
-    res.json(clients);
+
+    const formatted = clients.map((client) => {
+      const latestLedger = client.user.ledgerEntries[0];
+      const cashVal = client.openingCashBalance ?? 0;
+      const bankVal = client.openingBankBalance ?? 0;
+      const cashOpening = client.openingCashBalanceType === 'CREDIT' ? cashVal : -cashVal;
+      const bankOpening = client.openingBankBalanceType === 'CREDIT' ? bankVal : -bankVal;
+
+      const currentCashBalance = latestLedger ? (latestLedger.cashBalanceAfter ?? 0) : cashOpening;
+      const currentBankBalance = latestLedger ? (latestLedger.bankBalanceAfter ?? 0) : bankOpening;
+      const currentBalance = latestLedger ? latestLedger.balanceAfter : (cashOpening + bankOpening);
+
+      const { ledgerEntries, ...userWithoutLedger } = client.user;
+
+      return {
+        ...client,
+        user: userWithoutLedger,
+        currentCashBalance,
+        currentBankBalance,
+        currentBalance,
+      };
+    });
+
+    res.json(formatted);
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch clients' });
   }
@@ -41,6 +75,12 @@ router.post('/', async (req, res) => {
     fingerprintVerified = false,
     createdById: overrideCreatedById,
     createdAt,
+    openingCashBalance,
+    openingCashBalanceType = 'CREDIT',
+    openingBankBalance,
+    openingBankBalanceType = 'CREDIT',
+    openingBalance,
+    openingBalanceType = 'CREDIT',
   } = req.body;
 
   const jwtUserId = req.user!.userId;
@@ -65,6 +105,16 @@ router.post('/', async (req, res) => {
         customDate.setHours(now.getHours(), now.getMinutes(), now.getSeconds(), now.getMilliseconds());
       }
     }
+  }
+
+  let cashVal = Number(openingCashBalance || 0);
+  let cashType = openingCashBalanceType;
+  let bankVal = Number(openingBankBalance || 0);
+  let bankType = openingBankBalanceType;
+
+  if (openingCashBalance === undefined && openingBankBalance === undefined && openingBalance !== undefined) {
+    cashVal = Number(openingBalance);
+    cashType = openingBalanceType;
   }
 
   try {
@@ -92,27 +142,34 @@ router.post('/', async (req, res) => {
           fingerprintVerified,
           createdById,
           createdAt: customDate || undefined,
+          openingCashBalance: cashVal,
+          openingCashBalanceType: cashType,
+          openingBankBalance: bankVal,
+          openingBankBalanceType: bankType,
         },
         include: {
           user: { select: { firstName: true, lastName: true, phone: true } },
         },
       });
 
-      const { openingBalance, openingBalanceType } = req.body;
-      if (openingBalance && openingBalanceType) {
-        const bal = Number(openingBalance);
-        if (bal > 0) {
-          const isCredit = openingBalanceType === 'CREDIT';
-          await tx.ledgerEntry.create({
-            data: {
-              userId: user.id,
-              credit: isCredit ? bal : 0,
-              debit: isCredit ? 0 : bal,
-              balanceAfter: isCredit ? bal : -bal,
-              createdAt: customDate || undefined,
-            },
-          });
-        }
+      const isCashCredit = cashType === 'CREDIT';
+      const isBankCredit = bankType === 'CREDIT';
+      const cashBalance = isCashCredit ? cashVal : -cashVal;
+      const bankBalance = isBankCredit ? bankVal : -bankVal;
+      const totalBalance = cashBalance + bankBalance;
+
+      if (cashVal > 0 || bankVal > 0) {
+        await tx.ledgerEntry.create({
+          data: {
+            userId: user.id,
+            credit: (isCashCredit ? cashVal : 0) + (isBankCredit ? bankVal : 0),
+            debit: (isCashCredit ? 0 : cashVal) + (isBankCredit ? 0 : bankVal),
+            balanceAfter: totalBalance,
+            cashBalanceAfter: cashBalance,
+            bankBalanceAfter: bankBalance,
+            createdAt: customDate || undefined,
+          },
+        });
       }
 
       await tx.auditLog.create({
@@ -121,7 +178,16 @@ router.post('/', async (req, res) => {
           entityType: 'CLIENT',
           entityId: client.id,
           performedBy: createdById,
-          details: { firstName, lastName, phone, type, openingBalance, openingBalanceType },
+          details: {
+            firstName,
+            lastName,
+            phone,
+            type,
+            openingCashBalance: cashVal,
+            openingCashBalanceType: cashType,
+            openingBankBalance: bankVal,
+            openingBankBalanceType: bankType,
+          },
           createdAt: customDate || undefined,
         },
       });
@@ -141,7 +207,18 @@ router.get('/:id', async (req, res) => {
     const client = await prisma.clientProfile.findUnique({
       where: { id: req.params.id },
       include: {
-        user: { select: { firstName: true, lastName: true, phone: true } },
+        user: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            phone: true,
+            ledgerEntries: {
+              orderBy: { createdAt: 'desc' },
+              take: 1
+            }
+          }
+        },
         transactions: {
           orderBy: { createdAt: 'desc' },
           take: 20,
@@ -152,38 +229,253 @@ router.get('/:id', async (req, res) => {
       },
     });
     if (!client) return res.status(404).json({ error: 'Client not found' });
-    res.json(client);
+
+    const latestLedger = client.user.ledgerEntries[0];
+    const cashVal = client.openingCashBalance ?? 0;
+    const bankVal = client.openingBankBalance ?? 0;
+    const cashOpening = client.openingCashBalanceType === 'CREDIT' ? cashVal : -cashVal;
+    const bankOpening = client.openingBankBalanceType === 'CREDIT' ? bankVal : -bankVal;
+
+    const currentCashBalance = latestLedger ? (latestLedger.cashBalanceAfter ?? 0) : cashOpening;
+    const currentBankBalance = latestLedger ? (latestLedger.bankBalanceAfter ?? 0) : bankOpening;
+    const currentBalance = latestLedger ? latestLedger.balanceAfter : (cashOpening + bankOpening);
+
+    const { ledgerEntries, ...userWithoutLedger } = client.user;
+
+    res.json({
+      ...client,
+      user: userWithoutLedger,
+      currentCashBalance,
+      currentBankBalance,
+      currentBalance,
+    });
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch client' });
   }
 });
 
 router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) => {
-  const { address, idProofType, idProofNumber, notes, fingerprintVerified, firstName, lastName, phone } = req.body;
+  const {
+    address,
+    idProofType,
+    idProofNumber,
+    notes,
+    fingerprintVerified,
+    firstName,
+    lastName,
+    phone,
+    openingCashBalance,
+    openingCashBalanceType,
+    openingBankBalance,
+    openingBankBalanceType,
+    closingCashBalance,
+    closingBankBalance,
+  } = req.body;
+
   try {
-    const client = await prisma.clientProfile.update({
-      where: { id: req.params.id as string },
-      data: { 
-        address, 
-        idProofType, 
-        idProofNumber, 
-        notes, 
-        fingerprintVerified,
-        user: {
-          update: {
-            firstName: firstName !== undefined ? firstName : undefined,
-            lastName: lastName !== undefined ? lastName : undefined,
-            phone: phone !== undefined ? phone : undefined,
-          }
+    const updatedClient = await prisma.$transaction(async (tx) => {
+      const existingClient = await tx.clientProfile.findUnique({
+        where: { id: req.params.id as string },
+        include: { user: true },
+      });
+
+      if (!existingClient) {
+        throw new Error('Client not found');
+      }
+
+      const clientUserId = existingClient.userId;
+
+      const transactionEntries = await tx.ledgerEntry.findMany({
+        where: { userId: clientUserId, NOT: { transactionId: null } },
+        include: { transaction: true },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      let netCashTxAmount = 0;
+      let netBankTxAmount = 0;
+
+      for (const entry of transactionEntries) {
+        if (!entry.transaction) continue;
+        const txMethod = entry.transaction.method;
+        const txDir = entry.transaction.direction;
+        const txAmount = entry.transaction.amount;
+        const txCashAmount = entry.transaction.cashAmount ?? 0;
+        const txBankAmount = entry.transaction.bankAmount ?? 0;
+
+        let cashPart = 0;
+        let bankPart = 0;
+
+        if (txMethod === 'CASH') {
+          cashPart = txAmount;
+        } else if (txMethod === 'BANK') {
+          bankPart = txAmount;
+        } else if (txMethod === 'CASH_BANK') {
+          cashPart = txCashAmount;
+          bankPart = txBankAmount;
         }
-      },
-      include: {
-        user: { select: { firstName: true, lastName: true, phone: true } },
-      },
+
+        const isCredit = txDir === 'IN';
+        netCashTxAmount += isCredit ? cashPart : -cashPart;
+        netBankTxAmount += isCredit ? bankPart : -bankPart;
+      }
+
+      let cashVal = openingCashBalance !== undefined ? Number(openingCashBalance) : existingClient.openingCashBalance;
+      let cashType = openingCashBalanceType !== undefined ? openingCashBalanceType : existingClient.openingCashBalanceType;
+      let bankVal = openingBankBalance !== undefined ? Number(openingBankBalance) : existingClient.openingBankBalance;
+      let bankType = openingBankBalanceType !== undefined ? openingBankBalanceType : existingClient.openingBankBalanceType;
+
+      if (closingCashBalance !== undefined) {
+        const desiredClosingCash = Number(closingCashBalance);
+        const requiredOpeningCash = desiredClosingCash - netCashTxAmount;
+        cashVal = Math.abs(requiredOpeningCash);
+        cashType = requiredOpeningCash >= 0 ? 'CREDIT' : 'DEBIT';
+      }
+
+      if (closingBankBalance !== undefined) {
+        const desiredClosingBank = Number(closingBankBalance);
+        const requiredOpeningBank = desiredClosingBank - netBankTxAmount;
+        bankVal = Math.abs(requiredOpeningBank);
+        bankType = requiredOpeningBank >= 0 ? 'CREDIT' : 'DEBIT';
+      }
+
+      const client = await tx.clientProfile.update({
+        where: { id: req.params.id as string },
+        data: {
+          address,
+          idProofType,
+          idProofNumber,
+          notes,
+          fingerprintVerified,
+          openingCashBalance: cashVal,
+          openingCashBalanceType: cashType,
+          openingBankBalance: bankVal,
+          openingBankBalanceType: bankType,
+          user: {
+            update: {
+              firstName: firstName !== undefined ? firstName : undefined,
+              lastName: lastName !== undefined ? lastName : undefined,
+              phone: phone !== undefined ? phone : undefined,
+            },
+          },
+        },
+        include: {
+          user: { select: { id: true, firstName: true, lastName: true, phone: true } },
+        },
+      });
+
+      let openingLedger = await tx.ledgerEntry.findFirst({
+        where: { userId: clientUserId, transactionId: null },
+      });
+
+      const cashBalance = cashType === 'CREDIT' ? cashVal : -cashVal;
+      const bankBalance = bankType === 'CREDIT' ? bankVal : -bankVal;
+      const totalBalance = cashBalance + bankBalance;
+
+      const isCashCredit = cashType === 'CREDIT';
+      const isBankCredit = bankType === 'CREDIT';
+      const creditVal = (isCashCredit ? cashVal : 0) + (isBankCredit ? bankVal : 0);
+      const debitVal = (isCashCredit ? 0 : cashVal) + (isBankCredit ? 0 : bankVal);
+
+      if (openingLedger) {
+        openingLedger = await tx.ledgerEntry.update({
+          where: { id: openingLedger.id },
+          data: {
+            credit: creditVal,
+            debit: debitVal,
+            balanceAfter: totalBalance,
+            cashBalanceAfter: cashBalance,
+            bankBalanceAfter: bankBalance,
+          },
+        });
+      } else {
+        openingLedger = await tx.ledgerEntry.create({
+          data: {
+            userId: clientUserId,
+            credit: creditVal,
+            debit: debitVal,
+            balanceAfter: totalBalance,
+            cashBalanceAfter: cashBalance,
+            bankBalanceAfter: bankBalance,
+            createdAt: existingClient.createdAt,
+          },
+        });
+      }
+
+      let currentRunningCash = cashBalance;
+      let currentRunningBank = bankBalance;
+
+      const allEntries = await tx.ledgerEntry.findMany({
+        where: { userId: clientUserId },
+        include: { transaction: true },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+
+      for (const entry of allEntries) {
+        if (entry.transactionId === null) {
+          continue;
+        }
+
+        if (!entry.transaction) continue;
+        const txMethod = entry.transaction.method;
+        const txDir = entry.transaction.direction;
+        const txAmount = entry.transaction.amount;
+        const txCashAmount = entry.transaction.cashAmount ?? 0;
+        const txBankAmount = entry.transaction.bankAmount ?? 0;
+
+        let cashPart = 0;
+        let bankPart = 0;
+
+        if (txMethod === 'CASH') {
+          cashPart = txAmount;
+        } else if (txMethod === 'BANK') {
+          bankPart = txAmount;
+        } else if (txMethod === 'CASH_BANK') {
+          cashPart = txCashAmount;
+          bankPart = txBankAmount;
+        }
+
+        const isCredit = txDir === 'IN';
+        currentRunningCash = isCredit ? currentRunningCash + cashPart : currentRunningCash - cashPart;
+        currentRunningBank = isCredit ? currentRunningBank + bankPart : currentRunningBank - bankPart;
+        const currentRunningTotal = currentRunningCash + currentRunningBank;
+
+        await tx.ledgerEntry.update({
+          where: { id: entry.id },
+          data: {
+            cashBalanceAfter: currentRunningCash,
+            bankBalanceAfter: currentRunningBank,
+            balanceAfter: currentRunningTotal,
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'CLIENT',
+          entityId: client.id,
+          performedBy: req.user!.userId,
+          details: {
+            firstName,
+            lastName,
+            phone,
+            openingCashBalance: cashVal,
+            openingCashBalanceType: cashType,
+            openingBankBalance: bankVal,
+            openingBankBalanceType: bankType,
+            closingCashBalance,
+            closingBankBalance,
+          },
+        },
+      });
+
+      return client;
     });
-    res.json(client);
-  } catch (error) {
-    res.status(400).json({ error: 'Failed to update client' });
+
+    res.json(updatedClient);
+  } catch (error: any) {
+    console.error(error);
+    res.status(400).json({ error: error.message || 'Failed to update client' });
   }
 });
 
