@@ -275,7 +275,7 @@ router.get('/ledger/:userId', async (req, res) => {
       include: {
         transaction: {
           select: {
-            direction: true, method: true, amount: true, performedByLabel: true, description: true,
+            direction: true, method: true, amount: true, cashAmount: true, bankAmount: true, performedByLabel: true, description: true,
             client: { include: { user: { select: { firstName: true, lastName: true } } } },
           },
         },
