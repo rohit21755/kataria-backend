@@ -38,8 +38,8 @@ router.get('/', async (req, res) => {
       const latestLedger = client.user.ledgerEntries[0];
       const cashVal = client.openingCashBalance ?? 0;
       const bankVal = client.openingBankBalance ?? 0;
-      const cashOpening = client.openingCashBalanceType === 'CREDIT' ? cashVal : -cashVal;
-      const bankOpening = client.openingBankBalanceType === 'CREDIT' ? bankVal : -bankVal;
+      const cashOpening = client.openingCashBalanceType === 'DEBIT' ? cashVal : -cashVal;
+      const bankOpening = client.openingBankBalanceType === 'DEBIT' ? bankVal : -bankVal;
 
       const currentCashBalance = latestLedger ? (latestLedger.cashBalanceAfter ?? 0) : cashOpening;
       const currentBankBalance = latestLedger ? (latestLedger.bankBalanceAfter ?? 0) : bankOpening;
@@ -152,10 +152,10 @@ router.post('/', async (req, res) => {
         },
       });
 
-      const isCashCredit = cashType === 'CREDIT';
-      const isBankCredit = bankType === 'CREDIT';
-      const cashBalance = isCashCredit ? cashVal : -cashVal;
-      const bankBalance = isBankCredit ? bankVal : -bankVal;
+      const isCashDebit = cashType === 'DEBIT';
+      const isBankDebit = bankType === 'DEBIT';
+      const cashBalance = isCashDebit ? cashVal : -cashVal;
+      const bankBalance = isBankDebit ? bankVal : -bankVal;
       const totalBalance = cashBalance + bankBalance;
 
       if (cashVal > 0 || bankVal > 0) {
@@ -233,8 +233,8 @@ router.get('/:id', async (req, res) => {
     const latestLedger = client.user.ledgerEntries[0];
     const cashVal = client.openingCashBalance ?? 0;
     const bankVal = client.openingBankBalance ?? 0;
-    const cashOpening = client.openingCashBalanceType === 'CREDIT' ? cashVal : -cashVal;
-    const bankOpening = client.openingBankBalanceType === 'CREDIT' ? bankVal : -bankVal;
+    const cashOpening = client.openingCashBalanceType === 'DEBIT' ? cashVal : -cashVal;
+    const bankOpening = client.openingBankBalanceType === 'DEBIT' ? bankVal : -bankVal;
 
     const currentCashBalance = latestLedger ? (latestLedger.cashBalanceAfter ?? 0) : cashOpening;
     const currentBankBalance = latestLedger ? (latestLedger.bankBalanceAfter ?? 0) : bankOpening;
@@ -285,11 +285,14 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
 
       const clientUserId = existingClient.userId;
 
-      const transactionEntries = await tx.ledgerEntry.findMany({
-        where: { userId: clientUserId, NOT: { transactionId: null } },
+      // Fetch all entries and filter in JS — Prisma's NOT: { transactionId: null }
+      // doesn't reliably work with MongoDB null fields
+      const allEntriesForCalc = await tx.ledgerEntry.findMany({
+        where: { userId: clientUserId },
         include: { transaction: true },
         orderBy: { createdAt: 'asc' },
       });
+      const transactionEntries = allEntriesForCalc.filter(e => e.transaction !== null);
 
       let netCashTxAmount = 0;
       let netBankTxAmount = 0;
@@ -319,12 +322,12 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
         netBankTxAmount += isCredit ? bankPart : -bankPart;
       }
 
-      const existingCashOpening = existingClient.openingCashBalanceType === 'CREDIT' 
+      const existingCashOpening = existingClient.openingCashBalanceType === 'DEBIT' 
         ? existingClient.openingCashBalance 
         : -existingClient.openingCashBalance;
       const existingClosingCash = existingCashOpening + netCashTxAmount;
 
-      const existingBankOpening = existingClient.openingBankBalanceType === 'CREDIT' 
+      const existingBankOpening = existingClient.openingBankBalanceType === 'DEBIT' 
         ? existingClient.openingBankBalance 
         : -existingClient.openingBankBalance;
       const existingClosingBank = existingBankOpening + netBankTxAmount;
@@ -391,23 +394,24 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
           user: { select: { id: true, firstName: true, lastName: true, phone: true } },
         },
       });
-
-      let openingLedger = await tx.ledgerEntry.findFirst({
-        where: { userId: clientUserId, transactionId: null },
+      // Fetch ALL entries and filter in JS — Prisma's { transactionId: null } 
+      // doesn't reliably match null fields in MongoDB
+      const allClientEntries = await tx.ledgerEntry.findMany({
+        where: { userId: clientUserId },
+        include: { transaction: true },
+        orderBy: { createdAt: 'asc' },
       });
 
-      const cashBalance = cashType === 'CREDIT' ? cashVal : -cashVal;
-      const bankBalance = bankType === 'CREDIT' ? bankVal : -bankVal;
+      const openingLedgers = allClientEntries.filter(e => e.transaction === null);
+
+      const cashBalance = cashType === 'DEBIT' ? cashVal : -cashVal;
+      const bankBalance = bankType === 'DEBIT' ? bankVal : -bankVal;
       const totalBalance = cashBalance + bankBalance;
 
-      const isCashCredit = cashType === 'CREDIT';
-      const isBankCredit = bankType === 'CREDIT';
-      const creditVal = (isCashCredit ? cashVal : 0) + (isBankCredit ? bankVal : 0);
-      const debitVal = (isCashCredit ? 0 : cashVal) + (isBankCredit ? 0 : bankVal);
-
-      if (openingLedger) {
+      let openingLedger;
+      if (openingLedgers.length > 0) {
         openingLedger = await tx.ledgerEntry.update({
-          where: { id: openingLedger.id },
+          where: { id: openingLedgers[0].id },
           data: {
             credit: 0,
             debit: 0,
@@ -416,6 +420,14 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
             bankBalanceAfter: bankBalance,
           },
         });
+
+        // Self-heal: Delete ALL duplicate opening ledger entries
+        if (openingLedgers.length > 1) {
+          const duplicateIds = openingLedgers.slice(1).map(el => el.id);
+          await tx.ledgerEntry.deleteMany({
+            where: { id: { in: duplicateIds } },
+          });
+        }
       } else {
         openingLedger = await tx.ledgerEntry.create({
           data: {
@@ -433,18 +445,19 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
       let currentRunningCash = cashBalance;
       let currentRunningBank = bankBalance;
 
-      const allEntries = await tx.ledgerEntry.findMany({
+      // Re-fetch all entries after duplicate cleanup
+      const recalcEntries = await tx.ledgerEntry.findMany({
         where: { userId: clientUserId },
         include: { transaction: true },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       });
 
-      for (const entry of allEntries) {
-        if (entry.transactionId === null) {
+      for (const entry of recalcEntries) {
+        // Skip opening balance entries (no linked transaction)
+        if (!entry.transaction) {
           continue;
         }
 
-        if (!entry.transaction) continue;
         const txMethod = entry.transaction.method;
         const txDir = entry.transaction.direction;
         const txAmount = entry.transaction.amount;

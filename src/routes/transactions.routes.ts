@@ -197,8 +197,8 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
         if (client) {
           const cashVal = client.openingCashBalance ?? 0;
           const bankVal = client.openingBankBalance ?? 0;
-          prevCashBalance = client.openingCashBalanceType === 'CREDIT' ? cashVal : -cashVal;
-          prevBankBalance = client.openingBankBalanceType === 'CREDIT' ? bankVal : -bankVal;
+          prevCashBalance = client.openingCashBalanceType === 'DEBIT' ? cashVal : -cashVal;
+          prevBankBalance = client.openingBankBalanceType === 'DEBIT' ? bankVal : -bankVal;
           prevBalance = prevCashBalance + prevBankBalance;
         }
       }
