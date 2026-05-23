@@ -470,6 +470,9 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
       });
 
       return client;
+    }, {
+      maxWait: 20000,
+      timeout: 45000
     });
 
     res.json(updatedClient);
