@@ -82,15 +82,18 @@ model ClientProfile {
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
-  openingCashBalance     Float    @default(0)
-  openingCashBalanceType String   @default("CREDIT") // "CREDIT" | "DEBIT"
-  openingBankBalance     Float    @default(0)
-  openingBankBalanceType String   @default("CREDIT") // "CREDIT" | "DEBIT"
+  // Opening balances (set at creation, editable only via PUT /clients/:id)
+  // Debit = business owes client; Credit = client owes business
+  openingDebitCash    Float    @default(0)
+  openingDebitBank    Float    @default(0)
+  openingCreditCash   Float    @default(0)
+  openingCreditBank   Float    @default(0)
 
   transactions        Transaction[] @relation("ClientTransactions")
 }
 
-// direction: IN = money coming in, OUT = money going out
+// direction: IN  = Credit transaction — client pays business → reduces credit balance
+// direction: OUT = Debit transaction  — business pays client → reduces debit balance
 // method: CASH | BANK | CASH_BANK
 // For CASH_BANK: cashAmount + bankAmount must equal amount
 // For BANK or CASH_BANK: bankAccountNumber, bankName, bankReference required
@@ -139,9 +142,13 @@ model LedgerEntry {
   transaction   Transaction? @relation(fields: [transactionId], references: [id])
   debit         Float       @default(0)
   credit        Float       @default(0)
+  // Four independent balance buckets — never go below zero
+  debitCashAfter   Float    @default(0)  // business owes client (cash)
+  debitBankAfter   Float    @default(0)  // business owes client (bank)
+  creditCashAfter  Float    @default(0)  // client owes business (cash)
+  creditBankAfter  Float    @default(0)  // client owes business (bank)
+  // Net balance = (debitCash + debitBank) - (creditCash + creditBank)
   balanceAfter  Float
-  cashBalanceAfter Float    @default(0)
-  bankBalanceAfter Float    @default(0)
   createdAt     DateTime    @default(now())
 }
 

@@ -10,5 +10,13 @@
     "skipLibCheck": true,
     "resolveJsonModule": true
   },
-  "include": ["src/**/*"]
+  "include": ["src/**/*"],
+  "exclude": [
+    "src/fix_shyam.ts",
+    "src/fix_all_ledgers.ts",
+    "src/debug_recalc.ts",
+    "src/diagnose_ledger.ts",
+    "src/cleanup_opening_balances.ts",
+    "src/migrate_to_dual_balance.ts"
+  ]
 }

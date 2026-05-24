@@ -31,8 +31,11 @@ async function main() {
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
 
-    const openingEntries = entries.filter(e => e.transaction === null);
-    const txEntries = entries.filter(e => e.transaction !== null);
+    const cashBal = entries.filter((e: any) => e.transactionId === null).reduce((s: number, e: any) => s + (e.cashBalanceAfter || 0), 0);
+    const bankBal = entries.filter((e: any) => e.transactionId === null).reduce((s: number, e: any) => s + (e.bankBalanceAfter || 0), 0);
+
+    const openingEntries = entries.filter((e: any) => e.transaction === null);
+    const txEntries = entries.filter((e: any) => e.transaction !== null);
 
     console.log(`Total entries: ${entries.length} | Opening: ${openingEntries.length} | With transactions: ${txEntries.length}\n`);
 

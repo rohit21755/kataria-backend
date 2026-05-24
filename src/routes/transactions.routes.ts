@@ -6,6 +6,42 @@ const router = Router();
 
 router.use(authenticateToken);
 
+// ─── Helper: read the latest dual balances for a client user ────────────────
+async function getLatestBalances(tx: any, clientUserId: string, clientProfileId: string) {
+  const lastEntry = await tx.ledgerEntry.findFirst({
+    where: { userId: clientUserId },
+    orderBy: { createdAt: 'desc' },
+  });
+
+  if (lastEntry) {
+    return {
+      debitCash:  lastEntry.debitCashAfter  ?? 0,
+      debitBank:  lastEntry.debitBankAfter  ?? 0,
+      creditCash: lastEntry.creditCashAfter ?? 0,
+      creditBank: lastEntry.creditBankAfter ?? 0,
+    };
+  }
+
+  // No entries yet — use opening balances from client profile
+  const profile = await tx.clientProfile.findUnique({
+    where: { id: clientProfileId },
+    select: {
+      openingDebitCash:  true,
+      openingDebitBank:  true,
+      openingCreditCash: true,
+      openingCreditBank: true,
+    },
+  });
+
+  return {
+    debitCash:  profile?.openingDebitCash  ?? 0,
+    debitBank:  profile?.openingDebitBank  ?? 0,
+    creditCash: profile?.openingCreditCash ?? 0,
+    creditBank: profile?.openingCreditBank ?? 0,
+  };
+}
+
+// ─── GET / ───────────────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
     const { clientId, officeId, status, direction, method, startDate, endDate } = req.query;
@@ -49,6 +85,7 @@ router.get('/', async (req, res) => {
   }
 });
 
+// ─── POST / — Create Transaction ─────────────────────────────────────────────
 router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), async (req, res) => {
   const {
     direction,
@@ -68,8 +105,6 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
     agentPhone,
     clientSignature,
     authorizedSignature,
-    // performedById can be overridden (for office WebAuthn flow)
-    // if not provided, defaults to the JWT user
     performedById: overridePerformerId,
     createdAt,
   } = req.body;
@@ -97,14 +132,26 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
     if (!cashAmount || !bankAmount) {
       return res.status(400).json({ error: 'cashAmount and bankAmount required for CASH_BANK method' });
     }
-    if (Math.abs((cashAmount + bankAmount) - amount) > 0.01) {
+    if (Math.abs((Number(cashAmount) + Number(bankAmount)) - Number(amount)) > 0.01) {
       return res.status(400).json({ error: 'cashAmount + bankAmount must equal amount' });
     }
   }
 
+  // Resolve cash/bank parts
+  const totalAmount = Number(amount);
+  let cashPart = 0;
+  let bankPart = 0;
+  if (method === 'CASH') {
+    cashPart = totalAmount;
+  } else if (method === 'BANK') {
+    bankPart = totalAmount;
+  } else {
+    cashPart = Number(cashAmount || 0);
+    bankPart = Number(bankAmount || 0);
+  }
+
   // Determine the actual performer
   let effectivePerformerId = jwtUserId;
-
   if (overridePerformerId && (jwtRole === 'SUPER_ADMIN' || jwtRole === 'OFFICE_STAFF')) {
     effectivePerformerId = overridePerformerId;
   }
@@ -133,18 +180,74 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
     if (!performerUser) return res.status(404).json({ error: 'Performer user not found' });
     if (!clientProfile) return res.status(404).json({ error: 'Client not found' });
 
-    // Build performedByLabel
     const performedByLabel =
       jwtRole === 'SUPER_ADMIN' && !overridePerformerId
         ? 'Admin'
         : `${performerUser.firstName} ${performerUser.lastName}`.trim();
 
     const result = await prisma.$transaction(async (tx) => {
+      // Read current balances
+      const prev = await getLatestBalances(tx, clientProfile.userId, clientId);
+
+      // ── Validate: amount must not exceed the relevant pending balance ────────
+      if (direction === 'OUT') {
+        // Debit transaction — business pays client
+        if (method === 'CASH' && cashPart > prev.debitCash + 0.01) {
+          throw new Error(`Cash debit payment ₹${cashPart} exceeds pending debit cash balance ₹${prev.debitCash}`);
+        }
+        if (method === 'BANK' && bankPart > prev.debitBank + 0.01) {
+          throw new Error(`Bank debit payment ₹${bankPart} exceeds pending debit bank balance ₹${prev.debitBank}`);
+        }
+        if (method === 'CASH_BANK') {
+          if (cashPart > prev.debitCash + 0.01) {
+            throw new Error(`Cash component ₹${cashPart} exceeds pending debit cash balance ₹${prev.debitCash}`);
+          }
+          if (bankPart > prev.debitBank + 0.01) {
+            throw new Error(`Bank component ₹${bankPart} exceeds pending debit bank balance ₹${prev.debitBank}`);
+          }
+        }
+      } else {
+        // Credit transaction — client pays business
+        if (method === 'CASH' && cashPart > prev.creditCash + 0.01) {
+          throw new Error(`Cash credit payment ₹${cashPart} exceeds pending credit cash balance ₹${prev.creditCash}`);
+        }
+        if (method === 'BANK' && bankPart > prev.creditBank + 0.01) {
+          throw new Error(`Bank credit payment ₹${bankPart} exceeds pending credit bank balance ₹${prev.creditBank}`);
+        }
+        if (method === 'CASH_BANK') {
+          if (cashPart > prev.creditCash + 0.01) {
+            throw new Error(`Cash component ₹${cashPart} exceeds pending credit cash balance ₹${prev.creditCash}`);
+          }
+          if (bankPart > prev.creditBank + 0.01) {
+            throw new Error(`Bank component ₹${bankPart} exceeds pending credit bank balance ₹${prev.creditBank}`);
+          }
+        }
+      }
+
+      // ── Compute new balances ─────────────────────────────────────────────────
+      let newDebitCash  = prev.debitCash;
+      let newDebitBank  = prev.debitBank;
+      let newCreditCash = prev.creditCash;
+      let newCreditBank = prev.creditBank;
+
+      if (direction === 'OUT') {
+        // Debit transaction — reduces debit balances
+        newDebitCash = Math.max(0, prev.debitCash - cashPart);
+        newDebitBank = Math.max(0, prev.debitBank - bankPart);
+      } else {
+        // Credit transaction — reduces credit balances
+        newCreditCash = Math.max(0, prev.creditCash - cashPart);
+        newCreditBank = Math.max(0, prev.creditBank - bankPart);
+      }
+
+      const netBalance = (newDebitCash + newDebitBank) - (newCreditCash + newCreditBank);
+
+      // ── Create Transaction record ────────────────────────────────────────────
       const transaction = await tx.transaction.create({
         data: {
           direction,
           method,
-          amount: Number(amount),
+          amount: totalAmount,
           cashAmount: cashAmount ? Number(cashAmount) : null,
           bankAmount: bankAmount ? Number(bankAmount) : null,
           bankAccountNumber: bankAccountNumber || null,
@@ -170,70 +273,23 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
         },
       });
 
-      // Ledger entry for the client
-      const lastEntry = await tx.ledgerEntry.findFirst({
-        where: { userId: clientProfile.userId },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      let prevCashBalance = 0;
-      let prevBankBalance = 0;
-      let prevBalance = 0;
-
-      if (lastEntry) {
-        prevCashBalance = lastEntry.cashBalanceAfter ?? 0;
-        prevBankBalance = lastEntry.bankBalanceAfter ?? 0;
-        prevBalance = lastEntry.balanceAfter;
-      } else {
-        const client = await tx.clientProfile.findUnique({
-          where: { id: clientId },
-          select: {
-            openingCashBalance: true,
-            openingCashBalanceType: true,
-            openingBankBalance: true,
-            openingBankBalanceType: true,
-          },
-        });
-        if (client) {
-          const cashVal = client.openingCashBalance ?? 0;
-          const bankVal = client.openingBankBalance ?? 0;
-          prevCashBalance = client.openingCashBalanceType === 'DEBIT' ? cashVal : -cashVal;
-          prevBankBalance = client.openingBankBalanceType === 'DEBIT' ? bankVal : -bankVal;
-          prevBalance = prevCashBalance + prevBankBalance;
-        }
-      }
-
-      let transactionCashAmount = 0;
-      let transactionBankAmount = 0;
-
-      if (method === 'CASH') {
-        transactionCashAmount = Number(amount);
-      } else if (method === 'BANK') {
-        transactionBankAmount = Number(amount);
-      } else if (method === 'CASH_BANK') {
-        transactionCashAmount = Number(cashAmount || 0);
-        transactionBankAmount = Number(bankAmount || 0);
-      }
-
-      const isCredit = direction === 'IN';
-      const newCashBalance = isCredit ? prevCashBalance + transactionCashAmount : prevCashBalance - transactionCashAmount;
-      const newBankBalance = isCredit ? prevBankBalance + transactionBankAmount : prevBankBalance - transactionBankAmount;
-      const newBalance = newCashBalance + newBankBalance;
-
+      // ── Create LedgerEntry ───────────────────────────────────────────────────
       await tx.ledgerEntry.create({
         data: {
           userId: clientProfile.userId,
           transactionId: transaction.id,
-          credit: isCredit ? Number(amount) : 0,
-          debit: isCredit ? 0 : Number(amount),
-          balanceAfter: newBalance,
-          cashBalanceAfter: newCashBalance,
-          bankBalanceAfter: newBankBalance,
+          credit: direction === 'IN' ? totalAmount : 0,
+          debit:  direction === 'OUT' ? totalAmount : 0,
+          debitCashAfter:  newDebitCash,
+          debitBankAfter:  newDebitBank,
+          creditCashAfter: newCreditCash,
+          creditBankAfter: newCreditBank,
+          balanceAfter:    netBalance,
           createdAt: customDate || undefined,
         },
       });
 
-      // Update DailyCash (Only if the transaction is for today)
+      // ── Update DailyCash (today only) ────────────────────────────────────────
       const todayAtMidnight = new Date();
       todayAtMidnight.setHours(0, 0, 0, 0);
       const isTodayTransaction = txDay.getTime() === todayAtMidnight.getTime();
@@ -241,12 +297,12 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
       if (isTodayTransaction) {
         const dailyCashUpdate: Record<string, unknown> = { updatedAt: new Date() };
         if (method === 'CASH' || method === 'CASH_BANK') {
-          const cAmt = method === 'CASH' ? Number(amount) : Number(cashAmount);
+          const cAmt = method === 'CASH' ? totalAmount : Number(cashAmount);
           if (direction === 'IN') dailyCashUpdate.cashIn = { increment: cAmt };
           else dailyCashUpdate.cashOut = { increment: cAmt };
         }
         if (method === 'BANK' || method === 'CASH_BANK') {
-          const bAmt = method === 'BANK' ? Number(amount) : Number(bankAmount);
+          const bAmt = method === 'BANK' ? totalAmount : Number(bankAmount);
           if (direction === 'IN') dailyCashUpdate.bankIn = { increment: bAmt };
           else dailyCashUpdate.bankOut = { increment: bAmt };
         }
@@ -262,19 +318,15 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
           create: {
             date: txDay,
             openingBalance,
-            cashIn: (method === 'CASH' || method === 'CASH_BANK') && direction === 'IN'
-              ? Number(method === 'CASH' ? amount : cashAmount) : 0,
-            cashOut: (method === 'CASH' || method === 'CASH_BANK') && direction === 'OUT'
-              ? Number(method === 'CASH' ? amount : cashAmount) : 0,
-            bankIn: (method === 'BANK' || method === 'CASH_BANK') && direction === 'IN'
-              ? Number(method === 'BANK' ? amount : bankAmount) : 0,
-            bankOut: (method === 'BANK' || method === 'CASH_BANK') && direction === 'OUT'
-              ? Number(method === 'BANK' ? amount : bankAmount) : 0,
-            closingBalance: direction === 'IN' ? openingBalance + Number(amount) : openingBalance - Number(amount),
+            cashIn:  (method === 'CASH' || method === 'CASH_BANK') && direction === 'IN'  ? (method === 'CASH' ? totalAmount : Number(cashAmount)) : 0,
+            cashOut: (method === 'CASH' || method === 'CASH_BANK') && direction === 'OUT' ? (method === 'CASH' ? totalAmount : Number(cashAmount)) : 0,
+            bankIn:  (method === 'BANK' || method === 'CASH_BANK') && direction === 'IN'  ? (method === 'BANK' ? totalAmount : Number(bankAmount)) : 0,
+            bankOut: (method === 'BANK' || method === 'CASH_BANK') && direction === 'OUT' ? (method === 'BANK' ? totalAmount : Number(bankAmount)) : 0,
+            closingBalance: direction === 'IN' ? openingBalance + totalAmount : openingBalance - totalAmount,
           },
           update: {
             ...(dailyCashUpdate as object),
-            closingBalance: { increment: direction === 'IN' ? Number(amount) : -Number(amount) },
+            closingBalance: { increment: direction === 'IN' ? totalAmount : -totalAmount },
           },
         });
       }
@@ -285,7 +337,7 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
           entityType: 'TRANSACTION',
           entityId: transaction.id,
           performedBy: jwtUserId,
-          details: { direction, method, amount, clientId, performedByLabel },
+          details: { direction, method, amount: totalAmount, clientId, performedByLabel },
           createdAt: customDate || undefined,
         },
       });
@@ -294,12 +346,17 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
     });
 
     res.status(201).json(result);
-  } catch (error) {
+  } catch (error: any) {
     console.error(error);
-    res.status(500).json({ error: 'Transaction failed' });
+    const isValidationError = error.message && (
+      error.message.includes('exceeds pending') ||
+      error.message.includes('balance')
+    );
+    res.status(isValidationError ? 400 : 500).json({ error: error.message || 'Transaction failed' });
   }
 });
 
+// ─── POST /bulk-delete ────────────────────────────────────────────────────────
 router.post('/bulk-delete', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) => {
   const { ids } = req.body;
   if (!Array.isArray(ids) || ids.length === 0) {
@@ -310,6 +367,7 @@ router.post('/bulk-delete', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (r
     await prisma.$transaction(async (tx) => {
       const originals = await tx.transaction.findMany({
         where: { id: { in: ids } },
+        include: { client: { select: { userId: true } } },
       });
 
       const todayAtMidnight = new Date();
@@ -344,13 +402,14 @@ router.post('/bulk-delete', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (r
         }
       }
 
-      await tx.ledgerEntry.deleteMany({
-        where: { transactionId: { in: ids } },
-      });
+      await tx.ledgerEntry.deleteMany({ where: { transactionId: { in: ids } } });
+      await tx.transaction.deleteMany({ where: { id: { in: ids } } });
 
-      await tx.transaction.deleteMany({
-        where: { id: { in: ids } },
-      });
+      // Recalculate remaining ledger entries for affected clients
+      const affectedUserIds = [...new Set(originals.map(o => o.client.userId))];
+      for (const userId of affectedUserIds) {
+        await recalculateLedger(tx, userId);
+      }
     });
 
     res.json({ message: 'Transactions deleted successfully' });
@@ -360,12 +419,16 @@ router.post('/bulk-delete', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (r
   }
 });
 
+// ─── POST /:id/reverse ────────────────────────────────────────────────────────
 router.post('/:id/reverse', authorize(['SUPER_ADMIN']), async (req, res) => {
   const id = req.params.id as string;
   const performedById = req.user!.userId;
 
   try {
-    const original = await prisma.transaction.findUnique({ where: { id } });
+    const original = await prisma.transaction.findUnique({
+      where: { id },
+      include: { client: { select: { userId: true } } },
+    });
     if (!original) return res.status(404).json({ error: 'Transaction not found' });
     if (original.status === 'REVERSED') {
       return res.status(400).json({ error: 'Transaction already reversed' });
@@ -374,37 +437,15 @@ router.post('/:id/reverse', authorize(['SUPER_ADMIN']), async (req, res) => {
     const result = await prisma.$transaction(async (tx) => {
       await tx.transaction.update({ where: { id }, data: { status: 'REVERSED' } });
 
-      const clientProfile = await tx.clientProfile.findUnique({
-        where: { id: original.clientId },
-        select: { userId: true },
-      });
-      if (!clientProfile) throw new Error('Client not found');
+      // Delete ledger entry for this transaction
+      await tx.ledgerEntry.deleteMany({ where: { transactionId: id } });
 
-      const lastEntry = await tx.ledgerEntry.findFirst({
-        where: { userId: clientProfile.userId },
-        orderBy: { createdAt: 'desc' },
-      });
-      const prevBalance = lastEntry?.balanceAfter ?? 0;
-      // Reversal flips direction
-      const wasCredit = original.direction === 'IN';
-      const reversalBalance = wasCredit
-        ? prevBalance - original.amount
-        : prevBalance + original.amount;
+      // Recalculate all entries for this client
+      await recalculateLedger(tx, original.client.userId);
 
-      await tx.ledgerEntry.create({
-        data: {
-          userId: clientProfile.userId,
-          transactionId: id,
-          credit: wasCredit ? 0 : original.amount,
-          debit: wasCredit ? original.amount : 0,
-          balanceAfter: reversalBalance,
-        },
-      });
-
-      // Reverse DailyCash (Only if original transaction was for today)
+      // Reverse DailyCash (today only)
       const origDate = new Date(original.createdAt);
       origDate.setHours(0, 0, 0, 0);
-
       const todayAtMidnight = new Date();
       todayAtMidnight.setHours(0, 0, 0, 0);
 
@@ -449,17 +490,20 @@ router.post('/:id/reverse', authorize(['SUPER_ADMIN']), async (req, res) => {
   }
 });
 
+// ─── DELETE /:id ──────────────────────────────────────────────────────────────
 router.delete('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) => {
   const id = req.params.id as string;
   try {
     await prisma.$transaction(async (tx) => {
-      const original = await tx.transaction.findUnique({ where: { id } });
+      const original = await tx.transaction.findUnique({
+        where: { id },
+        include: { client: { select: { userId: true } } },
+      });
       if (!original) throw new Error('Transaction not found');
 
       if (original.status === 'COMPLETED') {
         const txDate = new Date(original.createdAt);
         txDate.setHours(0, 0, 0, 0);
-
         const todayAtMidnight = new Date();
         todayAtMidnight.setHours(0, 0, 0, 0);
 
@@ -486,13 +530,11 @@ router.delete('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, re
         }
       }
 
-      await tx.ledgerEntry.deleteMany({
-        where: { transactionId: id },
-      });
+      await tx.ledgerEntry.deleteMany({ where: { transactionId: id } });
+      await tx.transaction.delete({ where: { id } });
 
-      await tx.transaction.delete({
-        where: { id },
-      });
+      // Recalculate remaining entries
+      await recalculateLedger(tx, original.client.userId);
     });
 
     res.json({ message: 'Transaction deleted successfully' });
@@ -502,6 +544,7 @@ router.delete('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, re
   }
 });
 
+// ─── PUT /:id ─────────────────────────────────────────────────────────────────
 router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) => {
   const id = req.params.id as string;
   const { description, agentName, agentPhone, method, bankAccountNumber, bankName, ifscCode, bankReference, companyBankAccount } = req.body;
@@ -517,16 +560,94 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
         bankName,
         ifscCode,
         bankReference,
-        companyBankAccount
+        companyBankAccount,
       },
       include: {
         client: { include: { user: { select: { firstName: true, lastName: true } } } },
-      }
+      },
     });
     res.json(updated);
   } catch (err) {
     res.status(400).json({ error: 'Failed to update transaction' });
   }
 });
+
+// ─── Helper: recalculate all ledger entries for a client user ────────────────
+// Called after a transaction is deleted/reversed to restore correct balances.
+async function recalculateLedger(tx: any, userId: string) {
+  // Find the client profile for this user to get opening balances
+  const profile = await tx.clientProfile.findFirst({
+    where: { user: { id: userId } },
+    select: {
+      openingDebitCash:  true,
+      openingDebitBank:  true,
+      openingCreditCash: true,
+      openingCreditBank: true,
+    },
+  });
+
+  let debitCash  = profile?.openingDebitCash  ?? 0;
+  let debitBank  = profile?.openingDebitBank  ?? 0;
+  let creditCash = profile?.openingCreditCash ?? 0;
+  let creditBank = profile?.openingCreditBank ?? 0;
+
+  const entries = await tx.ledgerEntry.findMany({
+    where: { userId },
+    include: { transaction: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  });
+
+  for (const entry of entries) {
+    if (!entry.transaction) {
+      // Opening balance entry — set from profile opening values
+      const netBalance = (debitCash + debitBank) - (creditCash + creditBank);
+      await tx.ledgerEntry.update({
+        where: { id: entry.id },
+        data: {
+          debitCashAfter:  debitCash,
+          debitBankAfter:  debitBank,
+          creditCashAfter: creditCash,
+          creditBankAfter: creditBank,
+          balanceAfter:    netBalance,
+        },
+      });
+      continue;
+    }
+
+    const t = entry.transaction;
+    let cashPart = 0;
+    let bankPart = 0;
+
+    if (t.method === 'CASH') {
+      cashPart = t.amount;
+    } else if (t.method === 'BANK') {
+      bankPart = t.amount;
+    } else if (t.method === 'CASH_BANK') {
+      cashPart = t.cashAmount ?? 0;
+      bankPart = t.bankAmount ?? 0;
+    }
+
+    if (t.direction === 'OUT') {
+      debitCash = Math.max(0, debitCash - cashPart);
+      debitBank = Math.max(0, debitBank - bankPart);
+    } else {
+      creditCash = Math.max(0, creditCash - cashPart);
+      creditBank = Math.max(0, creditBank - bankPart);
+    }
+
+    const netBalance = (debitCash + debitBank) - (creditCash + creditBank);
+
+    await tx.ledgerEntry.update({
+      where: { id: entry.id },
+      data: {
+        debitCashAfter:  debitCash,
+        debitBankAfter:  debitBank,
+        creditCashAfter: creditCash,
+        creditBankAfter: creditBank,
+        balanceAfter:    netBalance,
+      },
+    });
+  }
+}
 
 export default router;

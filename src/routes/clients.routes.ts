@@ -8,6 +8,129 @@ const router = Router();
 router.use(authenticateToken);
 router.use(authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']));
 
+// ─── Helper: derive current 4-bucket balances from latest ledger entry ────────
+function deriveBalances(
+  latestEntry: {
+    debitCashAfter: number;
+    debitBankAfter: number;
+    creditCashAfter: number;
+    creditBankAfter: number;
+    balanceAfter: number;
+  } | null,
+  profile: {
+    openingDebitCash: number;
+    openingDebitBank: number;
+    openingCreditCash: number;
+    openingCreditBank: number;
+  }
+) {
+  if (latestEntry) {
+    const debitCash  = latestEntry.debitCashAfter  ?? 0;
+    const debitBank  = latestEntry.debitBankAfter  ?? 0;
+    const creditCash = latestEntry.creditCashAfter ?? 0;
+    const creditBank = latestEntry.creditBankAfter ?? 0;
+    return {
+      debitCashBalance:  debitCash,
+      debitBankBalance:  debitBank,
+      creditCashBalance: creditCash,
+      creditBankBalance: creditBank,
+      totalDebitBalance:  debitCash + debitBank,
+      totalCreditBalance: creditCash + creditBank,
+      netBalance: (debitCash + debitBank) - (creditCash + creditBank),
+    };
+  }
+  // No entries yet — use opening balances
+  const debitCash  = profile.openingDebitCash  ?? 0;
+  const debitBank  = profile.openingDebitBank  ?? 0;
+  const creditCash = profile.openingCreditCash ?? 0;
+  const creditBank = profile.openingCreditBank ?? 0;
+  return {
+    debitCashBalance:  debitCash,
+    debitBankBalance:  debitBank,
+    creditCashBalance: creditCash,
+    creditBankBalance: creditBank,
+    totalDebitBalance:  debitCash + debitBank,
+    totalCreditBalance: creditCash + creditBank,
+    netBalance: (debitCash + debitBank) - (creditCash + creditBank),
+  };
+}
+
+// ─── Helper: recalculate all ledger entries for a client user ─────────────────
+async function recalculateLedger(tx: any, userId: string, profileId: string) {
+  const profile = await tx.clientProfile.findUnique({
+    where: { id: profileId },
+    select: {
+      openingDebitCash:  true,
+      openingDebitBank:  true,
+      openingCreditCash: true,
+      openingCreditBank: true,
+    },
+  });
+
+  let debitCash  = profile?.openingDebitCash  ?? 0;
+  let debitBank  = profile?.openingDebitBank  ?? 0;
+  let creditCash = profile?.openingCreditCash ?? 0;
+  let creditBank = profile?.openingCreditBank ?? 0;
+
+  const entries = await tx.ledgerEntry.findMany({
+    where: { userId },
+    include: { transaction: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  });
+
+  for (const entry of entries) {
+    if (!entry.transaction) {
+      // Opening entry — reflects the opening balance at client creation
+      const net = (debitCash + debitBank) - (creditCash + creditBank);
+      await tx.ledgerEntry.update({
+        where: { id: entry.id },
+        data: {
+          debitCashAfter:  debitCash,
+          debitBankAfter:  debitBank,
+          creditCashAfter: creditCash,
+          creditBankAfter: creditBank,
+          balanceAfter:    net,
+        },
+      });
+      continue;
+    }
+
+    const t = entry.transaction;
+    let cashPart = 0;
+    let bankPart = 0;
+
+    if (t.method === 'CASH') {
+      cashPart = t.amount;
+    } else if (t.method === 'BANK') {
+      bankPart = t.amount;
+    } else if (t.method === 'CASH_BANK') {
+      cashPart = t.cashAmount ?? 0;
+      bankPart = t.bankAmount ?? 0;
+    }
+
+    if (t.direction === 'OUT') {
+      debitCash = Math.max(0, debitCash - cashPart);
+      debitBank = Math.max(0, debitBank - bankPart);
+    } else {
+      creditCash = Math.max(0, creditCash - cashPart);
+      creditBank = Math.max(0, creditBank - bankPart);
+    }
+
+    const net = (debitCash + debitBank) - (creditCash + creditBank);
+    await tx.ledgerEntry.update({
+      where: { id: entry.id },
+      data: {
+        debitCashAfter:  debitCash,
+        debitBankAfter:  debitBank,
+        creditCashAfter: creditCash,
+        creditBankAfter: creditBank,
+        balanceAfter:    net,
+      },
+    });
+  }
+}
+
+// ─── GET / ────────────────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   const jwtUserId = req.user!.userId;
   const jwtRole = req.user!.role;
@@ -25,9 +148,9 @@ router.get('/', async (req, res) => {
             phone: true,
             ledgerEntries: {
               orderBy: { createdAt: 'desc' },
-              take: 1
-            }
-          }
+              take: 1,
+            },
+          },
         },
         createdByUser: { select: { firstName: true, lastName: true } },
       },
@@ -35,24 +158,14 @@ router.get('/', async (req, res) => {
     });
 
     const formatted = clients.map((client) => {
-      const latestLedger = client.user.ledgerEntries[0];
-      const cashVal = client.openingCashBalance ?? 0;
-      const bankVal = client.openingBankBalance ?? 0;
-      const cashOpening = client.openingCashBalanceType === 'DEBIT' ? cashVal : -cashVal;
-      const bankOpening = client.openingBankBalanceType === 'DEBIT' ? bankVal : -bankVal;
-
-      const currentCashBalance = latestLedger ? (latestLedger.cashBalanceAfter ?? 0) : cashOpening;
-      const currentBankBalance = latestLedger ? (latestLedger.bankBalanceAfter ?? 0) : bankOpening;
-      const currentBalance = latestLedger ? latestLedger.balanceAfter : (cashOpening + bankOpening);
-
+      const latestLedger = client.user.ledgerEntries[0] ?? null;
+      const balances = deriveBalances(latestLedger, client);
       const { ledgerEntries, ...userWithoutLedger } = client.user;
 
       return {
         ...client,
         user: userWithoutLedger,
-        currentCashBalance,
-        currentBankBalance,
-        currentBalance,
+        ...balances,
       };
     });
 
@@ -62,6 +175,7 @@ router.get('/', async (req, res) => {
   }
 });
 
+// ─── POST / — Create Client ───────────────────────────────────────────────────
 router.post('/', async (req, res) => {
   const {
     firstName,
@@ -75,12 +189,16 @@ router.post('/', async (req, res) => {
     fingerprintVerified = false,
     createdById: overrideCreatedById,
     createdAt,
+    // New 4-bucket opening balance fields
+    openingDebitCash,
+    openingDebitBank,
+    openingCreditCash,
+    openingCreditBank,
+    // Legacy field support (backward compat)
     openingCashBalance,
     openingCashBalanceType = 'CREDIT',
     openingBankBalance,
     openingBankBalanceType = 'CREDIT',
-    openingBalance,
-    openingBalanceType = 'CREDIT',
   } = req.body;
 
   const jwtUserId = req.user!.userId;
@@ -107,14 +225,23 @@ router.post('/', async (req, res) => {
     }
   }
 
-  let cashVal = Number(openingCashBalance || 0);
-  let cashType = openingCashBalanceType;
-  let bankVal = Number(openingBankBalance || 0);
-  let bankType = openingBankBalanceType;
+  // Resolve opening balance values
+  // If new 4-field format provided, use directly; else fall back to legacy type-based format
+  let debitCash  = Number(openingDebitCash  ?? 0);
+  let debitBank  = Number(openingDebitBank  ?? 0);
+  let creditCash = Number(openingCreditCash ?? 0);
+  let creditBank = Number(openingCreditBank ?? 0);
 
-  if (openingCashBalance === undefined && openingBankBalance === undefined && openingBalance !== undefined) {
-    cashVal = Number(openingBalance);
-    cashType = openingBalanceType;
+  if (openingDebitCash === undefined && openingCreditCash === undefined && openingCashBalance !== undefined) {
+    const cashVal = Number(openingCashBalance);
+    debitCash  = openingCashBalanceType === 'DEBIT' ? cashVal : 0;
+    creditCash = openingCashBalanceType === 'CREDIT' ? cashVal : 0;
+  }
+
+  if (openingDebitBank === undefined && openingCreditBank === undefined && openingBankBalance !== undefined) {
+    const bankVal = Number(openingBankBalance);
+    debitBank  = openingBankBalanceType === 'DEBIT' ? bankVal : 0;
+    creditBank = openingBankBalanceType === 'CREDIT' ? bankVal : 0;
   }
 
   try {
@@ -142,31 +269,30 @@ router.post('/', async (req, res) => {
           fingerprintVerified,
           createdById,
           createdAt: customDate || undefined,
-          openingCashBalance: cashVal,
-          openingCashBalanceType: cashType,
-          openingBankBalance: bankVal,
-          openingBankBalanceType: bankType,
+          openingDebitCash:  debitCash,
+          openingDebitBank:  debitBank,
+          openingCreditCash: creditCash,
+          openingCreditBank: creditBank,
         },
         include: {
           user: { select: { firstName: true, lastName: true, phone: true } },
         },
       });
 
-      const isCashDebit = cashType === 'DEBIT';
-      const isBankDebit = bankType === 'DEBIT';
-      const cashBalance = isCashDebit ? cashVal : -cashVal;
-      const bankBalance = isBankDebit ? bankVal : -bankVal;
-      const totalBalance = cashBalance + bankBalance;
-
-      if (cashVal > 0 || bankVal > 0) {
+      // Create opening ledger entry if any opening balance exists
+      const hasOpening = debitCash > 0 || debitBank > 0 || creditCash > 0 || creditBank > 0;
+      if (hasOpening) {
+        const netBalance = (debitCash + debitBank) - (creditCash + creditBank);
         await tx.ledgerEntry.create({
           data: {
             userId: user.id,
             credit: 0,
-            debit: 0,
-            balanceAfter: totalBalance,
-            cashBalanceAfter: cashBalance,
-            bankBalanceAfter: bankBalance,
+            debit:  0,
+            debitCashAfter:  debitCash,
+            debitBankAfter:  debitBank,
+            creditCashAfter: creditCash,
+            creditBankAfter: creditBank,
+            balanceAfter:    netBalance,
             createdAt: customDate || undefined,
           },
         });
@@ -183,10 +309,10 @@ router.post('/', async (req, res) => {
             lastName,
             phone,
             type,
-            openingCashBalance: cashVal,
-            openingCashBalanceType: cashType,
-            openingBankBalance: bankVal,
-            openingBankBalanceType: bankType,
+            openingDebitCash:  debitCash,
+            openingDebitBank:  debitBank,
+            openingCreditCash: creditCash,
+            openingCreditBank: creditBank,
           },
           createdAt: customDate || undefined,
         },
@@ -202,6 +328,7 @@ router.post('/', async (req, res) => {
   }
 });
 
+// ─── GET /:id ─────────────────────────────────────────────────────────────────
 router.get('/:id', async (req, res) => {
   try {
     const client = await prisma.clientProfile.findUnique({
@@ -215,9 +342,9 @@ router.get('/:id', async (req, res) => {
             phone: true,
             ledgerEntries: {
               orderBy: { createdAt: 'desc' },
-              take: 1
-            }
-          }
+              take: 1,
+            },
+          },
         },
         transactions: {
           orderBy: { createdAt: 'desc' },
@@ -230,30 +357,21 @@ router.get('/:id', async (req, res) => {
     });
     if (!client) return res.status(404).json({ error: 'Client not found' });
 
-    const latestLedger = client.user.ledgerEntries[0];
-    const cashVal = client.openingCashBalance ?? 0;
-    const bankVal = client.openingBankBalance ?? 0;
-    const cashOpening = client.openingCashBalanceType === 'DEBIT' ? cashVal : -cashVal;
-    const bankOpening = client.openingBankBalanceType === 'DEBIT' ? bankVal : -bankVal;
-
-    const currentCashBalance = latestLedger ? (latestLedger.cashBalanceAfter ?? 0) : cashOpening;
-    const currentBankBalance = latestLedger ? (latestLedger.bankBalanceAfter ?? 0) : bankOpening;
-    const currentBalance = latestLedger ? latestLedger.balanceAfter : (cashOpening + bankOpening);
-
+    const latestLedger = client.user.ledgerEntries[0] ?? null;
+    const balances = deriveBalances(latestLedger, client);
     const { ledgerEntries, ...userWithoutLedger } = client.user;
 
     res.json({
       ...client,
       user: userWithoutLedger,
-      currentCashBalance,
-      currentBankBalance,
-      currentBalance,
+      ...balances,
     });
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch client' });
   }
 });
 
+// ─── PUT /:id — Edit Client (opening balance editable here only) ──────────────
 router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) => {
   const {
     address,
@@ -264,12 +382,16 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
     firstName,
     lastName,
     phone,
+    // New 4-bucket opening balance fields
+    openingDebitCash,
+    openingDebitBank,
+    openingCreditCash,
+    openingCreditBank,
+    // Legacy field support
     openingCashBalance,
     openingCashBalanceType,
     openingBankBalance,
     openingBankBalanceType,
-    closingCashBalance,
-    closingBankBalance,
   } = req.body;
 
   try {
@@ -279,95 +401,33 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
         include: { user: true },
       });
 
-      if (!existingClient) {
-        throw new Error('Client not found');
-      }
+      if (!existingClient) throw new Error('Client not found');
 
       const clientUserId = existingClient.userId;
 
-      // Fetch all entries and filter in JS — Prisma's NOT: { transactionId: null }
-      // doesn't reliably work with MongoDB null fields
-      const allEntriesForCalc = await tx.ledgerEntry.findMany({
-        where: { userId: clientUserId },
-        include: { transaction: true },
-        orderBy: { createdAt: 'asc' },
-      });
-      const transactionEntries = allEntriesForCalc.filter(e => e.transaction !== null);
+      // Resolve opening balance changes
+      let newDebitCash  = existingClient.openingDebitCash;
+      let newDebitBank  = existingClient.openingDebitBank;
+      let newCreditCash = existingClient.openingCreditCash;
+      let newCreditBank = existingClient.openingCreditBank;
 
-      let netCashTxAmount = 0;
-      let netBankTxAmount = 0;
+      if (openingDebitCash  !== undefined) newDebitCash  = Number(openingDebitCash);
+      if (openingDebitBank  !== undefined) newDebitBank  = Number(openingDebitBank);
+      if (openingCreditCash !== undefined) newCreditCash = Number(openingCreditCash);
+      if (openingCreditBank !== undefined) newCreditBank = Number(openingCreditBank);
 
-      for (const entry of transactionEntries) {
-        if (!entry.transaction) continue;
-        const txMethod = entry.transaction.method;
-        const txDir = entry.transaction.direction;
-        const txAmount = entry.transaction.amount;
-        const txCashAmount = entry.transaction.cashAmount ?? 0;
-        const txBankAmount = entry.transaction.bankAmount ?? 0;
-
-        let cashPart = 0;
-        let bankPart = 0;
-
-        if (txMethod === 'CASH') {
-          cashPart = txAmount;
-        } else if (txMethod === 'BANK') {
-          bankPart = txAmount;
-        } else if (txMethod === 'CASH_BANK') {
-          cashPart = txCashAmount;
-          bankPart = txBankAmount;
-        }
-
-        const isCredit = txDir === 'IN';
-        netCashTxAmount += isCredit ? cashPart : -cashPart;
-        netBankTxAmount += isCredit ? bankPart : -bankPart;
+      // Legacy support: if old-style fields sent, map them
+      if (openingCashBalance !== undefined && openingDebitCash === undefined && openingCreditCash === undefined) {
+        const t = openingCashBalanceType ?? 'CREDIT';
+        const v = Number(openingCashBalance);
+        newDebitCash  = t === 'DEBIT' ? v : 0;
+        newCreditCash = t === 'CREDIT' ? v : 0;
       }
-
-      const existingCashOpening = existingClient.openingCashBalanceType === 'DEBIT' 
-        ? existingClient.openingCashBalance 
-        : -existingClient.openingCashBalance;
-      const existingClosingCash = existingCashOpening + netCashTxAmount;
-
-      const existingBankOpening = existingClient.openingBankBalanceType === 'DEBIT' 
-        ? existingClient.openingBankBalance 
-        : -existingClient.openingBankBalance;
-      const existingClosingBank = existingBankOpening + netBankTxAmount;
-
-      const hasCashOpeningChanged = 
-        (openingCashBalance !== undefined && Number(openingCashBalance) !== existingClient.openingCashBalance) ||
-        (openingCashBalanceType !== undefined && openingCashBalanceType !== existingClient.openingCashBalanceType);
-
-      let cashVal = existingClient.openingCashBalance;
-      let cashType = existingClient.openingCashBalanceType;
-
-      if (hasCashOpeningChanged) {
-        cashVal = openingCashBalance !== undefined ? Number(openingCashBalance) : existingClient.openingCashBalance;
-        cashType = openingCashBalanceType !== undefined ? openingCashBalanceType : existingClient.openingCashBalanceType;
-      } else if (closingCashBalance !== undefined) {
-        const desiredClosingCash = Number(closingCashBalance);
-        if (Math.abs(desiredClosingCash - existingClosingCash) > 0.01) {
-          const requiredOpeningCash = desiredClosingCash - netCashTxAmount;
-          cashVal = Math.abs(requiredOpeningCash);
-          cashType = requiredOpeningCash >= 0 ? 'CREDIT' : 'DEBIT';
-        }
-      }
-
-      const hasBankOpeningChanged = 
-        (openingBankBalance !== undefined && Number(openingBankBalance) !== existingClient.openingBankBalance) ||
-        (openingBankBalanceType !== undefined && openingBankBalanceType !== existingClient.openingBankBalanceType);
-
-      let bankVal = existingClient.openingBankBalance;
-      let bankType = existingClient.openingBankBalanceType;
-
-      if (hasBankOpeningChanged) {
-        bankVal = openingBankBalance !== undefined ? Number(openingBankBalance) : existingClient.openingBankBalance;
-        bankType = openingBankBalanceType !== undefined ? openingBankBalanceType : existingClient.openingBankBalanceType;
-      } else if (closingBankBalance !== undefined) {
-        const desiredClosingBank = Number(closingBankBalance);
-        if (Math.abs(desiredClosingBank - existingClosingBank) > 0.01) {
-          const requiredOpeningBank = desiredClosingBank - netBankTxAmount;
-          bankVal = Math.abs(requiredOpeningBank);
-          bankType = requiredOpeningBank >= 0 ? 'CREDIT' : 'DEBIT';
-        }
+      if (openingBankBalance !== undefined && openingDebitBank === undefined && openingCreditBank === undefined) {
+        const t = openingBankBalanceType ?? 'CREDIT';
+        const v = Number(openingBankBalance);
+        newDebitBank  = t === 'DEBIT' ? v : 0;
+        newCreditBank = t === 'CREDIT' ? v : 0;
       }
 
       const client = await tx.clientProfile.update({
@@ -378,15 +438,15 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
           idProofNumber,
           notes,
           fingerprintVerified,
-          openingCashBalance: cashVal,
-          openingCashBalanceType: cashType,
-          openingBankBalance: bankVal,
-          openingBankBalanceType: bankType,
+          openingDebitCash:  newDebitCash,
+          openingDebitBank:  newDebitBank,
+          openingCreditCash: newCreditCash,
+          openingCreditBank: newCreditBank,
           user: {
             update: {
               firstName: firstName !== undefined ? firstName : undefined,
-              lastName: lastName !== undefined ? lastName : undefined,
-              phone: phone !== undefined ? phone : undefined,
+              lastName:  lastName  !== undefined ? lastName  : undefined,
+              phone:     phone     !== undefined ? phone     : undefined,
             },
           },
         },
@@ -394,102 +454,53 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
           user: { select: { id: true, firstName: true, lastName: true, phone: true } },
         },
       });
-      // Fetch ALL entries and filter in JS — Prisma's { transactionId: null } 
-      // doesn't reliably match null fields in MongoDB
-      const allClientEntries = await tx.ledgerEntry.findMany({
+
+      // Manage the opening ledger entry
+      const allEntries = await tx.ledgerEntry.findMany({
         where: { userId: clientUserId },
         include: { transaction: true },
         orderBy: { createdAt: 'asc' },
       });
 
-      const openingLedgers = allClientEntries.filter(e => e.transaction === null);
+      const openingEntries = allEntries.filter(e => e.transaction === null);
+      const hasOpening = newDebitCash > 0 || newDebitBank > 0 || newCreditCash > 0 || newCreditBank > 0;
+      const net = (newDebitCash + newDebitBank) - (newCreditCash + newCreditBank);
 
-      const cashBalance = cashType === 'DEBIT' ? cashVal : -cashVal;
-      const bankBalance = bankType === 'DEBIT' ? bankVal : -bankVal;
-      const totalBalance = cashBalance + bankBalance;
-
-      let openingLedger;
-      if (openingLedgers.length > 0) {
-        openingLedger = await tx.ledgerEntry.update({
-          where: { id: openingLedgers[0].id },
+      if (openingEntries.length > 0) {
+        await tx.ledgerEntry.update({
+          where: { id: openingEntries[0].id },
           data: {
-            credit: 0,
-            debit: 0,
-            balanceAfter: totalBalance,
-            cashBalanceAfter: cashBalance,
-            bankBalanceAfter: bankBalance,
+            debitCashAfter:  newDebitCash,
+            debitBankAfter:  newDebitBank,
+            creditCashAfter: newCreditCash,
+            creditBankAfter: newCreditBank,
+            balanceAfter:    net,
           },
         });
-
-        // Self-heal: Delete ALL duplicate opening ledger entries
-        if (openingLedgers.length > 1) {
-          const duplicateIds = openingLedgers.slice(1).map(el => el.id);
+        // Delete any duplicate opening entries
+        if (openingEntries.length > 1) {
           await tx.ledgerEntry.deleteMany({
-            where: { id: { in: duplicateIds } },
+            where: { id: { in: openingEntries.slice(1).map(e => e.id) } },
           });
         }
-      } else {
-        openingLedger = await tx.ledgerEntry.create({
+      } else if (hasOpening) {
+        await tx.ledgerEntry.create({
           data: {
             userId: clientUserId,
             credit: 0,
-            debit: 0,
-            balanceAfter: totalBalance,
-            cashBalanceAfter: cashBalance,
-            bankBalanceAfter: bankBalance,
+            debit:  0,
+            debitCashAfter:  newDebitCash,
+            debitBankAfter:  newDebitBank,
+            creditCashAfter: newCreditCash,
+            creditBankAfter: newCreditBank,
+            balanceAfter:    net,
             createdAt: existingClient.createdAt,
           },
         });
       }
 
-      let currentRunningCash = cashBalance;
-      let currentRunningBank = bankBalance;
-
-      // Re-fetch all entries after duplicate cleanup
-      const recalcEntries = await tx.ledgerEntry.findMany({
-        where: { userId: clientUserId },
-        include: { transaction: true },
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      });
-
-      for (const entry of recalcEntries) {
-        // Skip opening balance entries (no linked transaction)
-        if (!entry.transaction) {
-          continue;
-        }
-
-        const txMethod = entry.transaction.method;
-        const txDir = entry.transaction.direction;
-        const txAmount = entry.transaction.amount;
-        const txCashAmount = entry.transaction.cashAmount ?? 0;
-        const txBankAmount = entry.transaction.bankAmount ?? 0;
-
-        let cashPart = 0;
-        let bankPart = 0;
-
-        if (txMethod === 'CASH') {
-          cashPart = txAmount;
-        } else if (txMethod === 'BANK') {
-          bankPart = txAmount;
-        } else if (txMethod === 'CASH_BANK') {
-          cashPart = txCashAmount;
-          bankPart = txBankAmount;
-        }
-
-        const isCredit = txDir === 'IN';
-        currentRunningCash = isCredit ? currentRunningCash + cashPart : currentRunningCash - cashPart;
-        currentRunningBank = isCredit ? currentRunningBank + bankPart : currentRunningBank - bankPart;
-        const currentRunningTotal = currentRunningCash + currentRunningBank;
-
-        await tx.ledgerEntry.update({
-          where: { id: entry.id },
-          data: {
-            cashBalanceAfter: currentRunningCash,
-            bankBalanceAfter: currentRunningBank,
-            balanceAfter: currentRunningTotal,
-          },
-        });
-      }
+      // Recalculate all transaction-linked entries
+      await recalculateLedger(tx, clientUserId, req.params.id as string);
 
       await tx.auditLog.create({
         data: {
@@ -501,12 +512,10 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
             firstName,
             lastName,
             phone,
-            openingCashBalance: cashVal,
-            openingCashBalanceType: cashType,
-            openingBankBalance: bankVal,
-            openingBankBalanceType: bankType,
-            closingCashBalance,
-            closingBankBalance,
+            openingDebitCash:  newDebitCash,
+            openingDebitBank:  newDebitBank,
+            openingCreditCash: newCreditCash,
+            openingCreditBank: newCreditBank,
           },
         },
       });
@@ -514,7 +523,7 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
       return client;
     }, {
       maxWait: 20000,
-      timeout: 45000
+      timeout: 45000,
     });
 
     res.json(updatedClient);
@@ -524,6 +533,7 @@ router.put('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) 
   }
 });
 
+// ─── GET /:id/transactions ────────────────────────────────────────────────────
 router.get('/:id/transactions', async (req, res) => {
   const { id } = req.params;
   try {
@@ -541,6 +551,7 @@ router.get('/:id/transactions', async (req, res) => {
   }
 });
 
+// ─── DELETE /:id ──────────────────────────────────────────────────────────────
 router.delete('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, res) => {
   const id = req.params.id as string;
   try {
@@ -550,39 +561,22 @@ router.delete('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, re
         include: { user: true },
       });
 
-      if (!client) {
-        throw new Error('Client not found');
-      }
+      if (!client) throw new Error('Client not found');
 
-      await tx.ledgerEntry.deleteMany({
-        where: { userId: client.userId },
-      });
+      await tx.ledgerEntry.deleteMany({ where: { userId: client.userId } });
 
-      const txs = await tx.transaction.findMany({
-        where: { clientId: id },
-      });
-
+      const txs = await tx.transaction.findMany({ where: { clientId: id } });
       const txIds = txs.map(t => t.id);
 
       if (txIds.length > 0) {
-        await tx.ledgerEntry.deleteMany({
-          where: { transactionId: { in: txIds } },
-        });
-        await tx.transaction.deleteMany({
-          where: { id: { in: txIds } },
-        });
+        await tx.ledgerEntry.deleteMany({ where: { transactionId: { in: txIds } } });
+        await tx.transaction.deleteMany({ where: { id: { in: txIds } } });
       }
 
       await tx.deviceFingerprint.deleteMany({ where: { userId: client.userId } });
       await tx.biometricFingerprint.deleteMany({ where: { userId: client.userId } });
-
-      await tx.clientProfile.delete({
-        where: { id },
-      });
-
-      await tx.user.delete({
-        where: { id: client.userId },
-      });
+      await tx.clientProfile.delete({ where: { id } });
+      await tx.user.delete({ where: { id: client.userId } });
     });
 
     res.json({ message: 'Client deleted successfully' });

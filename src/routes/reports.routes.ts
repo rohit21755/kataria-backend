@@ -249,12 +249,14 @@ router.get('/user-balance/:userId', async (req, res) => {
   }
 });
 
-// ─── Ledger ─────────────────────────────────────────────────
+// ─── Ledger ─────────────────────────────────────────────────────────────────
 
 router.get('/ledger/:userId', async (req, res) => {
   const { userId } = req.params;
   const jwtUserId = req.user!.userId;
   const jwtRole = req.user!.role;
+  const period = (req.query.period as string) || 'all';
+  const { start, end } = periodRange(period);
 
   try {
     // If the user is a field worker and requesting someone else's ledger, ensure they created that client
