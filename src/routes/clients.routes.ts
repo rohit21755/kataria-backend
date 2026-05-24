@@ -136,7 +136,7 @@ router.get('/', async (req, res) => {
   const jwtRole = req.user!.role;
 
   try {
-    const whereClause = jwtRole === 'FIELD_WORKER' ? { createdById: jwtUserId } : {};
+    const whereClause = {};
     const clients = await prisma.clientProfile.findMany({
       where: whereClause,
       include: {

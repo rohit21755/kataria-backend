@@ -259,18 +259,7 @@ router.get('/ledger/:userId', async (req, res) => {
   const { start, end } = periodRange(period);
 
   try {
-    // If the user is a field worker and requesting someone else's ledger, ensure they created that client
-    if (jwtRole === 'FIELD_WORKER' && userId !== jwtUserId) {
-      const clientProfile = await prisma.clientProfile.findFirst({
-        where: {
-          userId,
-          createdById: jwtUserId,
-        },
-      });
-      if (!clientProfile) {
-        return res.status(403).json({ error: "Forbidden: You are only allowed to view your own ledger and your clients' ledger." });
-      }
-    }
+    // Removed restriction so office workers can see all clients' ledgers
 
     const entries = await prisma.ledgerEntry.findMany({
       where: { userId },
