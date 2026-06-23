@@ -136,15 +136,16 @@ router.get('/balance', async (req, res) => {
       } else {
         const prevTxns = await prisma.transaction.findMany({
           where: { status: 'COMPLETED', createdAt: { lt: start } },
-          select: { direction: true, amount: true },
+          select: { direction: true, amount: true, method: true, cashAmount: true },
         });
         for (const t of prevTxns) {
-          openingBalance += t.direction === 'IN' ? t.amount : -t.amount;
+          const cash = t.method === 'CASH' ? t.amount : (t.method === 'CASH_BANK' ? (t.cashAmount ?? 0) : 0);
+          openingBalance += t.direction === 'IN' ? cash : -cash;
         }
       }
     }
 
-    const closingBalance = openingBalance + totalIn - totalOut;
+    const closingBalance = openingBalance + cashIn - cashOut;
 
     res.json({ period, openingBalance, closingBalance, totalIn, totalOut, cashIn, cashOut, bankIn, bankOut });
   } catch (error) {
@@ -323,12 +324,13 @@ router.put('/daily-cash/:date', async (req, res) => {
         status: 'COMPLETED',
         createdAt: { gte: d, lte: endOfDay },
       },
-      select: { direction: true, amount: true },
+      select: { direction: true, amount: true, method: true, cashAmount: true },
     });
 
     let netTxnAmount = 0;
     for (const t of txns) {
-      netTxnAmount += t.direction === 'IN' ? t.amount : -t.amount;
+      const cashAmountVal = t.method === 'CASH' ? t.amount : (t.method === 'CASH_BANK' ? (t.cashAmount ?? 0) : 0);
+      netTxnAmount += t.direction === 'IN' ? cashAmountVal : -cashAmountVal;
     }
 
     const newOpening = openingBalance !== undefined ? Number(openingBalance) : existing.openingBalance;

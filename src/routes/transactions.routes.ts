@@ -313,6 +313,9 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
         });
         const openingBalance = prevDailyCash?.closingBalance ?? 0;
 
+        const cashAmountVal = method === 'CASH' ? totalAmount : (method === 'CASH_BANK' ? Number(cashAmount) : 0);
+        const netCashChange = direction === 'IN' ? cashAmountVal : -cashAmountVal;
+
         await tx.dailyCash.upsert({
           where: { date: txDay },
           create: {
@@ -322,11 +325,11 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
             cashOut: (method === 'CASH' || method === 'CASH_BANK') && direction === 'OUT' ? (method === 'CASH' ? totalAmount : Number(cashAmount)) : 0,
             bankIn:  (method === 'BANK' || method === 'CASH_BANK') && direction === 'IN'  ? (method === 'BANK' ? totalAmount : Number(bankAmount)) : 0,
             bankOut: (method === 'BANK' || method === 'CASH_BANK') && direction === 'OUT' ? (method === 'BANK' ? totalAmount : Number(bankAmount)) : 0,
-            closingBalance: direction === 'IN' ? openingBalance + totalAmount : openingBalance - totalAmount,
+            closingBalance: openingBalance + netCashChange,
           },
           update: {
             ...(dailyCashUpdate as object),
-            closingBalance: { increment: direction === 'IN' ? totalAmount : -totalAmount },
+            closingBalance: { increment: netCashChange },
           },
         });
       }
@@ -380,8 +383,10 @@ router.post('/bulk-delete', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (r
 
           if (txDate.getTime() === todayAtMidnight.getTime()) {
             const dailyCashReversal: Record<string, unknown> = {};
+            let cashAmountVal = 0;
             if (original.method === 'CASH' || original.method === 'CASH_BANK') {
               const cAmt = original.method === 'CASH' ? original.amount : (original.cashAmount ?? 0);
+              cashAmountVal = cAmt;
               if (original.direction === 'IN') dailyCashReversal.cashIn = { decrement: cAmt };
               else dailyCashReversal.cashOut = { decrement: cAmt };
             }
@@ -391,11 +396,13 @@ router.post('/bulk-delete', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (r
               else dailyCashReversal.bankOut = { decrement: bAmt };
             }
 
+            const netCashChange = original.direction === 'IN' ? -cashAmountVal : cashAmountVal;
+
             await tx.dailyCash.updateMany({
               where: { date: txDate },
               data: {
                 ...(dailyCashReversal as object),
-                closingBalance: { increment: original.direction === 'IN' ? -original.amount : original.amount },
+                closingBalance: { increment: netCashChange },
               },
             });
           }
@@ -451,8 +458,10 @@ router.post('/:id/reverse', authorize(['SUPER_ADMIN']), async (req, res) => {
 
       if (origDate.getTime() === todayAtMidnight.getTime()) {
         const dailyCashReversal: Record<string, unknown> = {};
+        let cashAmountVal = 0;
         if (original.method === 'CASH' || original.method === 'CASH_BANK') {
           const cAmt = original.method === 'CASH' ? original.amount : (original.cashAmount ?? 0);
+          cashAmountVal = cAmt;
           if (original.direction === 'IN') dailyCashReversal.cashIn = { decrement: cAmt };
           else dailyCashReversal.cashOut = { decrement: cAmt };
         }
@@ -462,11 +471,13 @@ router.post('/:id/reverse', authorize(['SUPER_ADMIN']), async (req, res) => {
           else dailyCashReversal.bankOut = { decrement: bAmt };
         }
 
+        const netCashChange = original.direction === 'IN' ? -cashAmountVal : cashAmountVal;
+
         await tx.dailyCash.updateMany({
           where: { date: todayAtMidnight },
           data: {
             ...(dailyCashReversal as object),
-            closingBalance: { increment: original.direction === 'IN' ? -original.amount : original.amount },
+            closingBalance: { increment: netCashChange },
           },
         });
       }
@@ -509,8 +520,10 @@ router.delete('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, re
 
         if (txDate.getTime() === todayAtMidnight.getTime()) {
           const dailyCashReversal: Record<string, unknown> = {};
+          let cashAmountVal = 0;
           if (original.method === 'CASH' || original.method === 'CASH_BANK') {
             const cAmt = original.method === 'CASH' ? original.amount : (original.cashAmount ?? 0);
+            cashAmountVal = cAmt;
             if (original.direction === 'IN') dailyCashReversal.cashIn = { decrement: cAmt };
             else dailyCashReversal.cashOut = { decrement: cAmt };
           }
@@ -520,11 +533,13 @@ router.delete('/:id', authorize(['SUPER_ADMIN', 'OFFICE_STAFF']), async (req, re
             else dailyCashReversal.bankOut = { decrement: bAmt };
           }
 
+          const netCashChange = original.direction === 'IN' ? -cashAmountVal : cashAmountVal;
+
           await tx.dailyCash.updateMany({
             where: { date: txDate },
             data: {
               ...(dailyCashReversal as object),
-              closingBalance: { increment: original.direction === 'IN' ? -original.amount : original.amount },
+              closingBalance: { increment: netCashChange },
             },
           });
         }
