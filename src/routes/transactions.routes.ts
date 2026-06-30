@@ -189,40 +189,7 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
       // Read current balances
       const prev = await getLatestBalances(tx, clientProfile.userId, clientId);
 
-      // ── Validate: amount must not exceed the relevant pending balance ────────
-      if (direction === 'OUT') {
-        // Debit transaction — business pays client
-        if (method === 'CASH' && cashPart > prev.debitCash + 0.01) {
-          throw new Error(`Cash debit payment ₹${cashPart} exceeds pending debit cash balance ₹${prev.debitCash}`);
-        }
-        if (method === 'BANK' && bankPart > prev.debitBank + 0.01) {
-          throw new Error(`Bank debit payment ₹${bankPart} exceeds pending debit bank balance ₹${prev.debitBank}`);
-        }
-        if (method === 'CASH_BANK') {
-          if (cashPart > prev.debitCash + 0.01) {
-            throw new Error(`Cash component ₹${cashPart} exceeds pending debit cash balance ₹${prev.debitCash}`);
-          }
-          if (bankPart > prev.debitBank + 0.01) {
-            throw new Error(`Bank component ₹${bankPart} exceeds pending debit bank balance ₹${prev.debitBank}`);
-          }
-        }
-      } else {
-        // Credit transaction — client pays business
-        if (method === 'CASH' && cashPart > prev.creditCash + 0.01) {
-          throw new Error(`Cash credit payment ₹${cashPart} exceeds pending credit cash balance ₹${prev.creditCash}`);
-        }
-        if (method === 'BANK' && bankPart > prev.creditBank + 0.01) {
-          throw new Error(`Bank credit payment ₹${bankPart} exceeds pending credit bank balance ₹${prev.creditBank}`);
-        }
-        if (method === 'CASH_BANK') {
-          if (cashPart > prev.creditCash + 0.01) {
-            throw new Error(`Cash component ₹${cashPart} exceeds pending credit cash balance ₹${prev.creditCash}`);
-          }
-          if (bankPart > prev.creditBank + 0.01) {
-            throw new Error(`Bank component ₹${bankPart} exceeds pending credit bank balance ₹${prev.creditBank}`);
-          }
-        }
-      }
+      // No balance limit validation — transactions are accepted regardless of pending balance
 
       // ── Compute new balances ─────────────────────────────────────────────────
       let newDebitCash  = prev.debitCash;
@@ -231,13 +198,25 @@ router.post('/', authorize(['SUPER_ADMIN', 'OFFICE_STAFF', 'FIELD_WORKER']), asy
       let newCreditBank = prev.creditBank;
 
       if (direction === 'OUT') {
-        // Debit transaction — reduces debit balances
-        newDebitCash = Math.max(0, prev.debitCash - cashPart);
-        newDebitBank = Math.max(0, prev.debitBank - bankPart);
+        // Business pays client — reduces debit balance; excess increases credit balance
+        const cashDebitUsed = Math.min(cashPart, prev.debitCash);
+        const cashCreditAdded = cashPart - cashDebitUsed;
+        const bankDebitUsed = Math.min(bankPart, prev.debitBank);
+        const bankCreditAdded = bankPart - bankDebitUsed;
+        newDebitCash  = prev.debitCash  - cashDebitUsed;
+        newDebitBank  = prev.debitBank  - bankDebitUsed;
+        newCreditCash = prev.creditCash + cashCreditAdded;
+        newCreditBank = prev.creditBank + bankCreditAdded;
       } else {
-        // Credit transaction — reduces credit balances
-        newCreditCash = Math.max(0, prev.creditCash - cashPart);
-        newCreditBank = Math.max(0, prev.creditBank - bankPart);
+        // Client pays business — reduces credit balance; excess increases debit balance
+        const cashCreditUsed = Math.min(cashPart, prev.creditCash);
+        const cashDebitAdded = cashPart - cashCreditUsed;
+        const bankCreditUsed = Math.min(bankPart, prev.creditBank);
+        const bankDebitAdded = bankPart - bankCreditUsed;
+        newCreditCash = prev.creditCash - cashCreditUsed;
+        newCreditBank = prev.creditBank - bankCreditUsed;
+        newDebitCash  = prev.debitCash  + cashDebitAdded;
+        newDebitBank  = prev.debitBank  + bankDebitAdded;
       }
 
       const netBalance = (newDebitCash + newDebitBank) - (newCreditCash + newCreditBank);
@@ -643,11 +622,19 @@ async function recalculateLedger(tx: any, userId: string) {
     }
 
     if (t.direction === 'OUT') {
-      debitCash = Math.max(0, debitCash - cashPart);
-      debitBank = Math.max(0, debitBank - bankPart);
+      const cashDebitUsed = Math.min(cashPart, debitCash);
+      const bankDebitUsed = Math.min(bankPart, debitBank);
+      debitCash   -= cashDebitUsed;
+      debitBank   -= bankDebitUsed;
+      creditCash  += cashPart - cashDebitUsed;
+      creditBank  += bankPart - bankDebitUsed;
     } else {
-      creditCash = Math.max(0, creditCash - cashPart);
-      creditBank = Math.max(0, creditBank - bankPart);
+      const cashCreditUsed = Math.min(cashPart, creditCash);
+      const bankCreditUsed = Math.min(bankPart, creditBank);
+      creditCash  -= cashCreditUsed;
+      creditBank  -= bankCreditUsed;
+      debitCash   += cashPart - cashCreditUsed;
+      debitBank   += bankPart - bankCreditUsed;
     }
 
     const netBalance = (debitCash + debitBank) - (creditCash + creditBank);

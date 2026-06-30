@@ -109,11 +109,19 @@ async function recalculateLedger(tx: any, userId: string, profileId: string) {
     }
 
     if (t.direction === 'OUT') {
-      debitCash = Math.max(0, debitCash - cashPart);
-      debitBank = Math.max(0, debitBank - bankPart);
+      const cashDebitUsed = Math.min(cashPart, debitCash);
+      const bankDebitUsed = Math.min(bankPart, debitBank);
+      debitCash  -= cashDebitUsed;
+      debitBank  -= bankDebitUsed;
+      creditCash += cashPart - cashDebitUsed;
+      creditBank += bankPart - bankDebitUsed;
     } else {
-      creditCash = Math.max(0, creditCash - cashPart);
-      creditBank = Math.max(0, creditBank - bankPart);
+      const cashCreditUsed = Math.min(cashPart, creditCash);
+      const bankCreditUsed = Math.min(bankPart, creditBank);
+      creditCash -= cashCreditUsed;
+      creditBank -= bankCreditUsed;
+      debitCash  += cashPart - cashCreditUsed;
+      debitBank  += bankPart - bankCreditUsed;
     }
 
     const net = (debitCash + debitBank) - (creditCash + creditBank);
